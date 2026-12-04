@@ -1,0 +1,8 @@
+PyQt5
+psycopg2-binary
+edge-tts
+sounddevice
+soundfile
+vosk
+# optional (Pitch/Tempo der Stimme, braucht zusätzlich das Programm "rubberband"):
+pyrubberband

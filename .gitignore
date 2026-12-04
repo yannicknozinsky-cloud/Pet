@@ -1,0 +1,7 @@
+# Lokale Config nicht ins Repo pushen
+saveconfig.py
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.db
