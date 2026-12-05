@@ -3,6 +3,7 @@ import socket
 import sqlite3
 from datetime import datetime
 
+from . import gcal, recur
 from .paths import find_db
 
 TABLES = {
@@ -14,6 +15,7 @@ TABLES = {
              "order": "date"},
 }
 NULLABLE = {"uhrzeitstart", "uhrzeitende", "ort"}
+EXTRA = {"termine": ["recurrence", "exdates", "google_event_id"]}      # nur lokal / Google
 
 DDL = [
     """CREATE TABLE IF NOT EXISTS websites(
@@ -60,6 +62,9 @@ def occurs_on(row, day):
         return False
     if day < d:
         return False
+    rule = row.get("recurrence")
+    if rule:
+        return recur.occurs(rule, d, day, (row.get("exdates") or "").split(","))
     rep = (row.get("repeate") or "no").lower()
     if rep == "daily":
         return True
@@ -82,9 +87,19 @@ class Database:
         self.s = settings
         self.path = find_db(settings.sync.db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.last_stats = {}
+        self.on_change = None          # wird von der App gesetzt: Sync anstoßen nach lokaler Änderung
         with self._lite() as c:
             for ddl in DDL:
                 c.execute(ddl)
+            have = {r[1] for r in c.execute("PRAGMA table_info(termine)")}
+            for col in ("google_event_id", "recurrence", "exdates"):
+                if col not in have:
+                    c.execute(f"ALTER TABLE termine ADD COLUMN {col} TEXT")
+            # alte Importe speicherten die Roh-Regel ("RRULE:FREQ=WEEKLY;…") in `repeate` -> sauber trennen
+            for rid, rep in c.execute("SELECT id, repeate FROM termine WHERE repeate LIKE 'RRULE%'").fetchall():
+                c.execute("UPDATE termine SET recurrence=?, repeate=? WHERE id=?",
+                          (rep, recur.repeat_of(rep), rid))
 
     # --- lokal ---
     def _lite(self):
@@ -92,16 +107,73 @@ class Database:
 
     def rows(self, table):
         spec = TABLES[table]
-        sql = f"SELECT {','.join(spec['cols'])} FROM {table} WHERE deletflag=0 ORDER BY {spec['order']}"
+        cols = ["id"] + spec["cols"] + EXTRA.get(table, [])
+        sql = f"SELECT {','.join(cols)} FROM {table} WHERE deletflag=0 ORDER BY {spec['order']}"
         try:
             with self._lite() as c:
-                return [dict(zip(spec["cols"], r)) for r in c.execute(sql).fetchall()]
+                return [dict(zip(cols, r)) for r in c.execute(sql).fetchall()]
         except sqlite3.Error as e:
             print(f"DB-Fehler ({table}): {e}")
             return []
 
+    # --- Termine: über id, Google ist führend ---
+    def google_active(self):
+        return gcal.configured(self.s)
+
+    def save_termin(self, v):
+        """Termin lokal speichern (neu oder mit v['id'] ändern) und Sync anstoßen. Gibt die id zurück."""
+        vals = {k: (None if v.get(k) in ("", None) and k in NULLABLE else v.get(k))
+                for k in ("name", "datum", "uhrzeitstart", "uhrzeitende", "ort", "repeate")}
+        vals["repeate"] = vals["repeate"] or "no"
+        with self._lite() as c:
+            old = None
+            if v.get("id"):
+                old = c.execute("SELECT repeate, recurrence, exdates FROM termine WHERE id=?",
+                                (v["id"],)).fetchone()
+            rule, ex = "", ""
+            if old:                       # komplexe Regel (z. B. alle 2 Wochen) behalten, solange die Auswahl gleich bleibt
+                if old[1] and recur.repeat_of(old[1]) == vals["repeate"]:
+                    rule = old[1]
+                ex = old[2] or ""
+            if old:
+                c.execute("UPDATE termine SET name=?, datum=?, uhrzeitstart=?, uhrzeitende=?, ort=?, repeate=?,"
+                          " recurrence=?, exdates=?, synchronized=0, deletflag=0 WHERE id=?",
+                          (vals["name"], vals["datum"], vals["uhrzeitstart"], vals["uhrzeitende"], vals["ort"],
+                           vals["repeate"], rule, ex, v["id"]))
+                tid = v["id"]
+            else:
+                cur = c.execute("INSERT INTO termine (name, datum, uhrzeitstart, uhrzeitende, ort, repeate,"
+                                " recurrence, exdates, synchronized, deletflag) VALUES (?,?,?,?,?,?,?,?,0,0)",
+                                (vals["name"], vals["datum"], vals["uhrzeitstart"], vals["uhrzeitende"],
+                                 vals["ort"], vals["repeate"], "", ""))
+                tid = cur.lastrowid
+        self._changed()
+        return tid
+
+    def delete_termin(self, tid):
+        """Termin löschen: nie synchronisierte sofort, sonst vormerken (Sync löscht dann in Google)."""
+        with self._lite() as c:
+            row = c.execute("SELECT synchronized, google_event_id FROM termine WHERE id=?", (tid,)).fetchone()
+            if row is None:
+                return
+            if row[1] or row[0]:
+                c.execute("UPDATE termine SET deletflag=1, synchronized=0 WHERE id=?", (tid,))
+            else:
+                c.execute("DELETE FROM termine WHERE id=?", (tid,))
+        self._changed()
+
+    def _changed(self):
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception as e:
+                print(f"[Sync] {e}")
+
     def upsert(self, table, values):
         """Lokal speichern, danach versuchen online zu pushen. True = online gespeichert."""
+        if table == "termine":
+            self.save_termin(values)
+            return False
         cols = TABLES[table]["cols"]
         vals = []
         for c in cols:
@@ -131,6 +203,11 @@ class Database:
 
     def delete(self, table, name):
         """True = online + lokal gelöscht, False = nur zum Löschen markiert."""
+        if table == "termine":
+            for r in self.rows("termine"):
+                if r["name"] == name:
+                    self.delete_termin(r["id"])
+            return False
         try:
             pg = self._pg()
             try:
@@ -174,27 +251,62 @@ class Database:
         cp.execute(f"INSERT INTO {table} ({','.join(rc)}) VALUES ({','.join(['%s'] * len(rc))}) "
                    f"ON CONFLICT (name) DO UPDATE SET {upd}", vals)
 
+    def sync_possible(self):
+        return self.google_active() or bool(self.s.sync.enabled and self.s.sync.host)
+
     def sync_all(self):
-        """Läuft im Hintergrund-Thread. Rückgabe (ok, Meldung)."""
-        if not self.s.sync.enabled:
+        """Läuft im Hintergrund-Thread. Rückgabe (ok, Meldung).
+        Termine: Google-Kalender (wenn eingerichtet), sonst Supabase. To-Dos/Websites: Supabase."""
+        if not self.sync_possible():
             return False, "Sync aus"
         if not internet_available():
             return False, "No Internet"
+        problems, google_on = [], self.google_active()
+        if google_on:
+            try:
+                self._sync_google()
+            except Exception as e:
+                problems.append(f"Google: {e}")
+        if self.s.sync.enabled and self.s.sync.host:
+            try:
+                self._sync_supabase(skip_termine=google_on)
+            except Exception as e:
+                problems.append(f"Supabase: {e}")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "Synchronised"
+
+    def _sync_google(self):
+        g = self.s.google
+        service = gcal.get_service(self.s)
+        lite = sqlite3.connect(self.path, timeout=15)
         try:
-            pg = self._pg(check=False)
-        except Exception as e:
-            return False, f"Verbindung fehlgeschlagen: {e}"
-        lite = sqlite3.connect(self.path, timeout=10)
+            sync = gcal.GCalSync(service, g.calendar_id, bool(g.write_back))
+            self.last_stats = sync.run(lite)
+            lite.commit()
+            if sync.errors:
+                raise gcal.GoogleError(sync.errors[0] + (f" (+{len(sync.errors) - 1} weitere)"
+                                                         if len(sync.errors) > 1 else ""))
+        except Exception:
+            lite.rollback()
+            raise
+        finally:
+            lite.close()
+
+    def _sync_supabase(self, skip_termine=False):
+        pg = self._pg(check=False)
+        lite = sqlite3.connect(self.path, timeout=15)
         try:
             for t in TABLES:
+                if t == "termine" and skip_termine:
+                    continue
                 self._sync_table(pg, lite, t)
             pg.commit()
             lite.commit()
-            return True, "Synchronised"
-        except Exception as e:
+        except Exception:
             pg.rollback()
             lite.rollback()
-            return False, str(e)
+            raise
         finally:
             pg.close()
             lite.close()
@@ -224,7 +336,10 @@ class Database:
                 sets = ",".join(f"{c}=?" for c in cols[1:])
                 lite.execute(f"UPDATE {t} SET {sets}, synchronized=1 WHERE name=?", vals[1:] + (name,))
         for name in set(local) - set(online):
-            lite.execute(f"DELETE FROM {t} WHERE name=?", (name,))
+            if t == "termine":      # Google-verknüpfte Termine nie nur wegen Supabase löschen
+                lite.execute("DELETE FROM termine WHERE name=? AND google_event_id IS NULL", (name,))
+            else:
+                lite.execute(f"DELETE FROM {t} WHERE name=?", (name,))
 
 
 class _Conn:

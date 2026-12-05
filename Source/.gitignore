@@ -1,2 +1,4 @@
 # Lokale Config nicht ins Repo pushen
 saveconfig.py
+Source/token.json
+Source/credentials.json

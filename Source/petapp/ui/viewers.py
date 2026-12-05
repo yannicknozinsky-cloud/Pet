@@ -3,6 +3,8 @@ from datetime import datetime
 
 from PyQt5 import QtCore, QtWidgets
 
+from .termin_viewer import TerminViewer  # noqa: F401  (neue Terminübersicht)
+
 TODO_STATES = ["todo", "doing", "done"]
 REPEATS = ["no", "daily", "weekly", "monthly", "yearly"]
 
@@ -138,26 +140,6 @@ class TableViewer(QtWidgets.QDialog):
 
     def validate(self, v):
         return "" if v.get("name") else "Name darf nicht leer sein."
-
-
-class TerminViewer(TableViewer):
-    TITLE = "Termine"
-    TABLE = "termine"
-    COLUMNS = [("name", "Name"), ("datum", "Datum"), ("uhrzeitstart", "von"),
-               ("uhrzeitende", "bis"), ("ort", "Ort"), ("repeate", "Wiederholen")]
-    FIELDS = [("name", "Name", "text", None), ("datum", "Datum", "date", None),
-              ("uhrzeitstart", "Von", "time", None), ("uhrzeitende", "Bis", "time", None),
-              ("ort", "Ort", "text", None), ("repeate", "Wiederholen", "choice", REPEATS)]
-
-    def validate(self, v):
-        if not v.get("name"):
-            return "Name darf nicht leer sein."
-        if not (_time_ok(v["uhrzeitstart"]) and _time_ok(v["uhrzeitende"])):
-            return "Uhrzeit bitte als HH:MM eingeben."
-        for k in ("uhrzeitstart", "uhrzeitende"):
-            if v[k]:
-                v[k] += ":00"
-        return ""
 
 
 class ToDoViewer(TableViewer):

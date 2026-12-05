@@ -57,6 +57,11 @@ class PetApp(QtCore.QObject):
         self.animals, self.friends, self.clones = {}, [], []
         self.detector = None
         self.sync_worker = None
+        self._resync = False
+        self.sync_timer = QtCore.QTimer(self)
+        self.sync_timer.setSingleShot(True)
+        self.sync_timer.timeout.connect(lambda: self.run_sync(quiet=True))
+        self.db.on_change = self.request_sync       # Änderungen in den Fenstern sofort nach Google/Online
         self.settings_dlg = None
         self.wake_signal.connect(self.on_wake)
 
@@ -65,6 +70,8 @@ class PetApp(QtCore.QObject):
         self.stage.add(self.pet)
         self.pet.place_on_floor(self.stage.world.home_cx(self.pet.size_px))
         self.pet.show()
+        if self.settings.general.start_throw and "--no-throw" not in argv:
+            self.throw_in()
         self.chatter = Chatter(self.stage)
         self.apply_companions()
         self.social.schedule()
@@ -75,8 +82,7 @@ class PetApp(QtCore.QObject):
 
     # ---------- Start ----------
     def startup(self):
-        if self.settings.sync.enabled and self.settings.sync.on_start and not self.no_sync \
-                and self.settings.sync.host:
+        if self.settings.sync.on_start and not self.no_sync and self.db.sync_possible():
             self.pet.say("Synchronisiere …", spoken="", now=True, colour="#d62828")
             self.run_sync(then=self.run_briefing)
         else:
@@ -90,13 +96,46 @@ class PetApp(QtCore.QObject):
             self.pet.say("Tipp: Rechtsklick auf mich → Einstellungen. Dort kannst du alles anpassen.")
         QtCore.QTimer.singleShot(1000, self.start_wakeword)
 
+    def throw_in(self):
+        """Zum Start wird das Pet aus einer oberen Bildschirmecke im Bogen geworfen und landet unten in der Mitte."""
+        import math
+        from .entity import G
+        p, w = self.pet, self.stage.world
+        half = p.size_px / 2
+        home = w.home_cx(p.size_px)
+        rx, ry, rw, rh = w.rect_at(home, w.bottom)               # Bildschirm, auf dem er landet
+        floor = ry + rh
+        side = random.choice([-1, 1])                            # linke oder rechte obere Ecke
+        start_cx = rx + half + 6 if side < 0 else rx + rw - half - 6
+        p.px = start_cx - half
+        p.py = ry + 4
+        h0 = floor - (p.py + p.size_px)
+        vy = -380.0                                              # erst leicht nach oben -> schöner Bogen
+        t = (-vy + math.sqrt(vy * vy + 2 * G * h0)) / G           # Flugzeit bis zum Boden
+        land_cx = rx + rw / 2                                    # Mitte unten
+        p.facing = 1 if land_cx > start_cx else -1
+        p.throw((land_cx - start_cx) / t, vy)
+        p.set_frame(p.FRAME_UP)
+        p._apply_pos(force=True)
+        if self.settings.chatter.react_to_events:
+            p.say(phrases.pick("thrown"), now=True, voice=False)
+
     # ---------- Sync ----------
-    def run_sync(self, manual=False, then=None):
+    def request_sync(self):
+        """Nach einer lokalen Änderung (Termin hinzufügen/ändern/löschen): kurz bündeln, dann im Hintergrund syncen."""
+        if self.db.sync_possible() and not self.no_sync:
+            self.sync_timer.start(1200)
+
+    def run_sync(self, manual=False, then=None, quiet=False):
         if self.sync_worker is not None and self.sync_worker.isRunning():
+            self._resync = True                       # danach nochmal, damit nichts verloren geht
             return
-        if manual and not (self.settings.sync.enabled and self.settings.sync.host):
-            self.pet.say("Sync ist nicht eingerichtet (Einstellungen → Sync & Daten).", now=True,
-                         colour="#d62828")
+        if not self.db.sync_possible():
+            if manual:
+                self.pet.say("Sync ist nicht eingerichtet (Einstellungen → Sync & Daten).", now=True,
+                             colour="#d62828")
+            if then:
+                then(False)
             return
         worker = SyncWorker(self.db)
         self.sync_worker = worker
@@ -109,10 +148,16 @@ class PetApp(QtCore.QObject):
             else:
                 text, col = "Failed", "#d62828"
                 print(f"[Sync] {msg}")
-            self.pet.say(text, spoken="synchronisiert." if ok else "fehlgeschlagen.", now=True,
-                         colour=col, secs=2.0)
+            if not (quiet and ok):                       # stille Hintergrund-Syncs melden nur Fehler
+                self.pet.say(text, spoken="synchronisiert." if ok else "fehlgeschlagen.", now=True,
+                             colour=col, secs=2.0)
+            if not ok and msg not in ("No Internet",) and (manual or not quiet):
+                self.pet.say(f"Sync-Problem: {msg[:140]}", spoken="", colour="#d62828", secs=6.0)
             if then:
                 then(ok)
+            if self._resync:
+                self._resync = False
+                QtCore.QTimer.singleShot(300, lambda: self.run_sync(quiet=True))
         worker.done.connect(finished)
         worker.start()
 
@@ -296,6 +341,12 @@ class PetApp(QtCore.QObject):
 def run(argv=None):
     argv = list(argv if argv is not None else sys.argv)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if "--speech-test" in argv:
+        from .speech import diagnose
+        diagnose(Settings.load())
+        return 0
+    if "--google-login" in argv or "--google-sync" in argv:
+        return cli_google()
     lock = QtCore.QLockFile(str(CONFIG_DIR / "pet.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
@@ -303,3 +354,14 @@ def run(argv=None):
         return 0
     app = PetApp(argv)
     return app.exec()
+
+
+def cli_google():
+    """`python3 main.py --google-sync`: Anmeldung + Abgleich im Terminal (zum Testen, ohne Fenster)."""
+    settings = Settings.load()
+    db = Database(settings)
+    ok, msg = db.sync_all()
+    print(("OK: " if ok else "FEHLER: ") + msg, db.last_stats)
+    for r in db.rows("termine")[:15]:
+        print(f"  {r['datum']} {(r['uhrzeitstart'] or '')[:5]:5} {r['name']}  [{r['repeate']}]")
+    return 0 if ok else 1

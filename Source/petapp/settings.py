@@ -11,7 +11,7 @@ COLOURS = ["blue", "green", "purple", "red"]
 DEFAULTS = {
     "general": {
         "user_name": "Yannick", "pet_name": "Taro", "pet_size": 128, "colour": "random",
-        "autostart": False, "use_available_geometry": True, "sprite_dir": "",
+        "autostart": False, "use_available_geometry": True, "sprite_dir": "", "start_throw": True,
     },
     "speech": {
         "mode": "voice", "voice": "de-DE-ConradNeural", "rate": 1.2, "pitch": 9,
@@ -37,6 +37,7 @@ DEFAULTS = {
         "enabled": True, "on_start": True, "db_path": "",
         "host": "", "database": "postgres", "user": "postgres", "password": "", "port": 5432,
     },
+    "google": {"enabled": True, "write_back": True, "credentials_path": "", "calendar_id": "primary"},
     "wakeword": {"enabled": True, "keywords": "hey taro, taro", "model_path": ""},
 }
 
@@ -50,6 +51,7 @@ SCHEMA = [
         ("general", "pet_size", "Größe (Pixel)", "int", (48, 400)),
         ("general", "colour", "Farbe beim Start", "choice", _COLOUR_CHOICES),
         ("general", "autostart", "Beim Anmelden automatisch starten", "bool", {}),
+        ("general", "start_throw", "Beim Start quer über den Bildschirm geworfen werden", "bool", {}),
         ("general", "use_available_geometry", "Taskleiste als Boden benutzen", "bool", {}),
         ("general", "sprite_dir", "Sprite-Ordner (leer = automatisch)", "dir", {}),
     ]),
@@ -106,7 +108,11 @@ SCHEMA = [
         ("companions", "animal_sounds", "Tiere melden sich (Wuff/Miau)", "bool", {}),
     ]),
     ("Sync & Daten", [
-        ("sync", "enabled", "Online-Sync (Supabase) benutzen", "bool", {}),
+        ("google", "enabled", "Google-Kalender für Termine benutzen", "bool", {}),
+        ("google", "write_back", "Änderungen aus der App auch in Google speichern", "bool", {}),
+        ("google", "credentials_path", "credentials.json (leer = automatisch suchen)", "file", {}),
+        ("google", "calendar_id", "Kalender-ID (primary = Hauptkalender)", "str", {}),
+        ("sync", "enabled", "Online-Sync (Supabase) für To-Dos/Websites benutzen", "bool", {}),
         ("sync", "on_start", "Beim Start synchronisieren", "bool", {}),
         ("sync", "db_path", "SQLite-Datei (leer = automatisch)", "file", {}),
         ("sync", "host", "Host", "str", {}),

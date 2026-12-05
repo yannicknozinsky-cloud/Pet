@@ -48,6 +48,7 @@ class Entity(QtWidgets.QLabel):
         self.air_from = 0.0
         self._cache = {}
         self._lines = deque()
+        self._line_wait = 0.0
         self._bubble = Bubble()
         self._bubble_left = 0.0
         self._bubble_voice = False
@@ -346,7 +347,12 @@ class Entity(QtWidgets.QLabel):
         if now:
             self._lines.clear()
             self._hide_bubble()
-        self._lines.append((text, spoken if voice else "", secs, html, colour))
+        job = None
+        sp = self.stage.speaker
+        if voice and spoken and self.is_voice and sp is not None and mode == "voice":
+            job = sp.prefetch(spoken)      # Stimme sofort erzeugen, damit Blase + Ton gemeinsam starten
+        self._lines.append((text, job, secs, html, colour))
+        self._line_wait = 0.0
 
     def say_now(self, text, **kw):
         self.say(text, now=True, **kw)
@@ -365,16 +371,21 @@ class Entity(QtWidgets.QLabel):
             if self._bubble_left <= 0 and not wait_voice:
                 self._hide_bubble()
         if not b.isVisible() and self._lines and self.isVisible():
-            text, spoken, secs, html, colour = self._lines.popleft()
+            job = self._lines[0][1]
+            if job is not None and not job.ready and self._line_wait < 4.0:
+                self._line_wait += dt          # auf die Stimme warten (max. 4 s), dann ohne Ton zeigen
+                return
+            self._line_wait = 0.0
+            text, job, secs, html, colour = self._lines.popleft()
             plain_len = len(strip_tags(text)) if html else len(text)
             b.set_content(text, html=html, colour=colour)
             self._bubble_left = secs if secs else max(self.stage.settings.speech.bubble_seconds,
                                                       1.2 + plain_len * 0.055)
             self._bubble_voice = False
             b.reset()
-            if spoken and self.is_voice and self.stage.speaker is not None and \
+            if job is not None and self.stage.speaker is not None and \
                     self.stage.settings.speech.mode == "voice":
-                self.stage.speaker.speak(spoken)
+                self.stage.speaker.speak(job)
                 self._bubble_voice = True
             b.show()
             b.raise_()
